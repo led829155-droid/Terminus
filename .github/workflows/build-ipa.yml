@@ -106,23 +106,40 @@ jobs:
           OUT="$PWD/build/$TARGET"
           mkdir -p "$OUT"
 
-          xcodebuild \
-            -project "$PROJECT" \
-            -target "$TARGET" \
-            -configuration "$CONFIGURATION" \
-            -sdk iphoneos \
-            ARCHS=arm64e \
-            ONLY_ACTIVE_ARCH=NO \
-            VALIDATE_PRODUCT=NO \
-            IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_ENTITLEMENTS="" \
-            DEVELOPMENT_TEAM="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
-            CONFIGURATION_BUILD_DIR="$OUT" \
-            build
+          build_once() {
+            xcodebuild \
+              -project "$PROJECT" \
+              -target "$TARGET" \
+              -configuration "$CONFIGURATION" \
+              -sdk iphoneos \
+              ARCHS=arm64e \
+              ONLY_ACTIVE_ARCH=NO \
+              VALIDATE_PRODUCT=NO \
+              IPHONEOS_DEPLOYMENT_TARGET="$1" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              DEVELOPMENT_TEAM="" \
+              PROVISIONING_PROFILE_SPECIFIER="" \
+              CONFIGURATION_BUILD_DIR="$OUT" \
+              build
+          }
+
+          # First pass with the strict deployment target (27.0 expected).
+          if build_once "$DEPLOY_TARGET"; then
+            echo "built_deploy_target=$DEPLOY_TARGET" >> "$GITHUB_OUTPUT"
+          else
+            SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+            if [ "$DEPLOY_TARGET" = "$SDK_VER" ]; then
+              echo "::error::Build failed with runner SDK $SDK_VER"
+              exit 1
+            fi
+            echo "::warning::Build failed at $DEPLOY_TARGET; retrying at runner SDK $SDK_VER"
+            rm -rf "$OUT"; mkdir -p "$OUT"
+            build_once "$SDK_VER"
+            echo "built_deploy_target=$SDK_VER" >> "$GITHUB_OUTPUT"
+          fi
 
           APP="$OUT/$TARGET.app"
           if [ ! -d "$APP" ]; then
