@@ -1,0 +1,262 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Xcode configuration"
+        required: false
+        default: "Release"
+        type: choice
+        options: ["Release", "Debug"]
+      deployment_target:
+        description: "Override IPHONEOS_DEPLOYMENT_TARGET (empty = auto from runner SDK)"
+        required: false
+        default: ""
+        type: string
+      runner:
+        description: "Runner label (needs Xcode 27 for the iOS 27.0 SDK)"
+        required: false
+        default: "macos-latest"
+        type: choice
+        options: ["macos-latest", "macos-26", "macos-15", "macos-14"]
+  push:
+    branches: ["main"]
+    paths:
+      - "sources/**"
+      - "src/**"
+      - "demo/**"
+      - "third_party/**"
+      - "resources/**"
+      - "Terminus.xcodeproj/**"
+      - ".github/workflows/build-ipa.yml"
+  release:
+    types: [published]
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }} (${{ inputs.configuration || 'Release' }})
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    env:
+      # Job-level so step `if:` can read it (secrets are not allowed inside a step `if:`).
+      HAS_SIGNING: ${{ secrets.BUILD_CERTIFICATE_BASE64 != '' && secrets.MOBILEPROVISION_BASE64 != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Terminus
+            project: Terminus.xcodeproj
+            target: Terminus
+          - name: Demo
+            project: demo/Demo.xcodeproj
+            target: Demo
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Select newest Xcode
+        id: xcode
+        run: |
+          set -euo pipefail
+          CANDIDATES=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V)
+          echo "Available Xcodes:"
+          echo "$CANDIDATES"
+          NEWEST=$(echo "$CANDIDATES" | tail -1)
+          if [ -z "$NEWEST" ]; then
+            echo "::error::No Xcode installation found on runner"
+            exit 1
+          fi
+          sudo xcode-select -s "$NEWEST/Contents/Developer"
+          echo "Using: $NEWEST"
+          xcodebuild -version
+
+          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iphoneos SDK: $SDK_VER"
+          OVERRIDE="${{ inputs.deployment_target }}"
+          REQ="${OVERRIDE:-27.0}"
+          # Terminus needs the iOS 27.0 SDK; fall back to the runner SDK when older.
+          NEED_LOWER=$(printf '%s\n' "$REQ" "$SDK_VER" | sort -V | head -1)
+          SDK_HIGHER=$(printf '%s\n' "$REQ" "$SDK_VER" | sort -V | tail -1)
+          if [ "$NEED_LOWER" = "$REQ" ] && [ "$SDK_HIGHER" = "$SDK_VER" ]; then
+            echo "deploy_target=$REQ" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Runner SDK $SDK_VER < required $REQ; using $SDK_VER (iOS 27 API use may fail to compile)"
+            echo "deploy_target=$SDK_VER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build ${{ matrix.target }}
+        id: build
+        env:
+          CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+          PROJECT: ${{ matrix.project }}
+          TARGET: ${{ matrix.target }}
+          DEPLOY_TARGET: ${{ steps.xcode.outputs.deploy_target }}
+        run: |
+          set -euo pipefail
+          OUT="$PWD/build/$TARGET"
+          mkdir -p "$OUT"
+
+          xcodebuild \
+            -project "$PROJECT" \
+            -target "$TARGET" \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            VALIDATE_PRODUCT=NO \
+            IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            CONFIGURATION_BUILD_DIR="$OUT" \
+            build
+
+          APP="$OUT/$TARGET.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::Build succeeded but $APP is missing"
+            exit 1
+          fi
+          echo "app_path=$APP" >> "$GITHUB_OUTPUT"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
+          lipo -info "$APP/$TARGET" || true
+
+      - name: Package unsigned IPA
+        id: package
+        env:
+          CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+          TARGET: ${{ matrix.target }}
+          APP: ${{ steps.build.outputs.app_path }}
+        run: |
+          set -euo pipefail
+          STAGE="package/$TARGET"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/Payload"
+          cp -R "$APP" "$STAGE/Payload/"
+          # Strip provisioning/profile residue so re-signers do not trip on it.
+          rm -rf "$STAGE/Payload/$TARGET.app/_CodeSignature" || true
+          rm -f  "$STAGE/Payload/$TARGET.app/embedded.mobileprovision" || true
+          rm -rf "$STAGE/Payload/$TARGET.app/SC_Info" || true
+
+          IPA="$PWD/dist/$TARGET-unsigned.ipa"
+          mkdir -p dist
+          ( cd "$STAGE" && zip -qry "$IPA" Payload )
+          unzip -l "$IPA" | head -20
+          ls -lh "$IPA"
+          echo "ipa_path=$IPA" >> "$GITHUB_OUTPUT"
+          echo "ipa_name=$(basename "$IPA")" >> "$GITHUB_OUTPUT"
+
+      - name: Import signing identity (optional)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          MOBILEPROVISION_BASE64: ${{ secrets.MOBILEPROVISION_BASE64 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          PROFILE_PATH="$RUNNER_TEMP/profile.mobileprovision"
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERT_PATH"
+          echo -n "$MOBILEPROVISION_BASE64" | base64 --decode -o "$PROFILE_PATH"
+
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          security create-keychain -p "${KEYCHAIN_PASSWORD:-ci}" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD:-ci}" "$KEYCHAIN"
+          security import "$CERT_PATH" -P "${P12_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD:-ci}" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/ci.mobileprovision"
+
+          # Extract the entitlements + app id the profile actually grants.
+          security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
+          /usr/libexec/PlistBuddy -x -c "Print :Entitlements" "$RUNNER_TEMP/profile.plist" > "$RUNNER_TEMP/entitlements.plist"
+          TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/profile.plist")
+          echo "SIGNING_TEAM=$TEAM_ID" >> "$GITHUB_ENV"
+          echo "Imported identity for team $TEAM_ID"
+
+      - name: Resign IPA (optional)
+        if: env.HAS_SIGNING == 'true'
+        env:
+          IPA: ${{ steps.package.outputs.ipa_path }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/resign-$TARGET"
+          rm -rf "$WORK"; mkdir -p "$WORK"
+          unzip -q "$IPA" -d "$WORK"
+          APP="$WORK/Payload/$TARGET.app"
+          ENT="$RUNNER_TEMP/entitlements.plist"
+
+          IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Apple (Development|Distribution)/{print $2; exit}')
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No usable codesigning identity in keychain"
+            exit 1
+          fi
+          echo "Signing as: $IDENTITY"
+
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -name "*.framework" -o -name "*.dylib" | while read -r item; do
+              codesign --force --timestamp=none --sign "$IDENTITY" --generate-entitlement-der "$item"
+            done
+          fi
+          codesign --force --timestamp=none --sign "$IDENTITY" \
+            --entitlements "$ENT" --generate-entitlement-der "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+          cp "$RUNNER_TEMP/profile.mobileprovision" "$APP/embedded.mobileprovision"
+          SIGNED="$PWD/dist/$TARGET-signed.ipa"
+          ( cd "$WORK" && zip -qry "$SIGNED" Payload )
+          ls -lh "$SIGNED"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-ipa
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload .app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}-app
+          path: build/${{ matrix.target }}/*.app
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Attach to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.ipa
+
+  summary:
+    name: Build summary
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report
+        run: |
+          echo "### Build result: ${{ needs.build.result }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Artifacts (unsigned): \`Terminus-ipa\`, \`Terminus-app\`, \`Demo-ipa\`, \`Demo-app\`." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Install: sign the .ipa with Sideloadly / eSign / TrollStore (iOS 27.0+ device, arm64e)." >> "$GITHUB_STEP_SUMMARY"
