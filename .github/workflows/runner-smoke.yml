@@ -1,0 +1,23 @@
+name: Runner smoke test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux runner
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hello
+        run: |
+          echo "runner alive: $(uname -a)"
+          echo "date: $(date -u)"
+
+  macos:
+    name: macOS runner
+    runs-on: macos-latest
+    steps:
+      - name: Hello
+        run: |
+          sw_vers
+          xcodebuild -version
