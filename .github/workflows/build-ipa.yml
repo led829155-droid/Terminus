@@ -10,11 +10,11 @@ on:
         type: choice
         options: ["Release", "Debug"]
       runner:
-        description: "Runner label. Terminus needs the iOS 27.0 SDK, so an Xcode 27 image is required."
+        description: "Runner label. macos-latest is fastest; xcode-27 gives the native iOS 27 SDK."
         required: false
-        default: "xcode-27"
+        default: "macos-latest"
         type: choice
-        options: ["xcode-27", "xcode-27-xlarge", "macos-latest", "macos-15", "macos-14"]
+        options: ["macos-latest", "xcode-27", "xcode-27-xlarge", "macos-26", "macos-15"]
       targets:
         description: "Space separated targets to build (Terminus Demo)"
         required: false
@@ -43,7 +43,7 @@ permissions:
 jobs:
   build:
     name: Build IPA
-    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     env:
       # Job-level so step `if:` can read it (secrets are not allowed inside a step `if:`).
       HAS_SIGNING: ${{ secrets.BUILD_CERTIFICATE_BASE64 != '' && secrets.MOBILEPROVISION_BASE64 != '' }}
@@ -53,53 +53,57 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Select Xcode with the iOS 27 SDK
+      - name: Select Xcode
         id: xcode
         env:
-          REQUIRED_SDK: "27.0"
+          TARGET_SDK: "27.0"
         run: |
           set -euo pipefail
-          # Terminus pins the iOS 27 ABI (HOST_VM_INFO64_COUNT == 0x68,
-          # sizeof(vm_statistics64_data_t) == 0x1a0). A 26.x SDK fails the
-          # static asserts at compile time, so select the SDK deliberately.
-          best_exact=""
-          best_any=""
-          best_any_ver=""
+          # krw.m pins the iOS 27 HOST_VM_INFO64 ABI in source
+          # (0x68 words / 0x1a0 bytes), so any Xcode that can emit arm64e for
+          # iphoneos works. Prefer the SDK that matches TARGET_SDK exactly, then
+          # the newest available; the deployment target follows whichever wins.
+          best=""; best_ver=""
           while IFS= read -r app; do
             [ -n "$app" ] || continue
             ver=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "?")
             echo "  $app -> iphoneos $ver"
-            case "$ver" in
-              "$REQUIRED_SDK") [ -n "$best_exact" ] || best_exact="$app" ;;
-              27.*)
-                if [ -z "$best_any" ] || [ "$(printf '%s\n%s\n' "$best_any_ver" "$ver" | sort -V | tail -1)" = "$ver" ]; then
-                  best_any="$app"; best_any_ver="$ver"
-                fi
-                ;;
-            esac
+            [ "$ver" = "?" ] && continue
+            major=${ver%%.*}
+            [ "$major" -ge 26 ] 2>/dev/null || continue
+            if [ "$ver" = "$TARGET_SDK" ]; then
+              best="$app"; best_ver="$ver"; break
+            fi
+            if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best_ver" "$ver" | sort -V | tail -1)" = "$ver" ]; then
+              best="$app"; best_ver="$ver"
+            fi
           done <<EOF
           $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V)
           EOF
 
-          if [ -n "$best_exact" ]; then
-            CHOSEN="$best_exact"; SDK_VER="$REQUIRED_SDK"
-          elif [ -n "$best_any" ]; then
-            CHOSEN="$best_any"; SDK_VER="$best_any_ver"
-          else
-            echo "::error::No Xcode on this runner provides an iOS 27 SDK. Use runner input 'xcode-27'."
+          if [ -z "$best" ]; then
+            echo "::error::No Xcode on this runner provides an iOS 26+ SDK."
             exit 1
           fi
 
-          sudo xcode-select -s "$CHOSEN/Contents/Developer"
-          echo "Using: $CHOSEN (iphoneos SDK $SDK_VER)"
+          sudo xcode-select -s "$best/Contents/Developer"
+          echo "Using: $best (iphoneos SDK $best_ver)"
           xcodebuild -version
-          echo "sdk=$SDK_VER" >> "$GITHUB_OUTPUT"
+
+          # Deploy as low as the installed SDK allows, never above 27.0.
+          DEPLOY=$(printf '%s\n%s\n' "$TARGET_SDK" "$best_ver" | sort -V | head -1)
+          if [ "$best_ver" != "$TARGET_SDK" ]; then
+            echo "::warning::Compiling against SDK $best_ver; the HOST_VM_INFO64 ABI is pinned in source, deployment target $DEPLOY."
+          fi
+          echo "sdk=$best_ver" >> "$GITHUB_OUTPUT"
+          echo "deploy_target=$DEPLOY" >> "$GITHUB_OUTPUT"
 
       - name: Build unsigned IPAs
         id: build
         env:
           CONFIGURATION: ${{ inputs.configuration || 'Release' }}
           TARGETS: ${{ inputs.targets || 'Terminus Demo' }}
+          DEPLOY_TARGET: ${{ steps.xcode.outputs.deploy_target }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -112,7 +116,6 @@ jobs:
             esac
           }
 
-          built=""
           for target in $TARGETS; do
             project=$(project_for "$target")
             if [ -z "$project" ]; then
@@ -120,7 +123,7 @@ jobs:
               exit 1
             fi
 
-            echo "=== $target ($project, $CONFIGURATION) ==="
+            echo "=== $target ($project, $CONFIGURATION, deploy $DEPLOY_TARGET) ==="
             out="$PWD/build/$target"
             rm -rf "$out"; mkdir -p "$out"
 
@@ -132,7 +135,7 @@ jobs:
               ARCHS=arm64e \
               ONLY_ACTIVE_ARCH=NO \
               VALIDATE_PRODUCT=NO \
-              IPHONEOS_DEPLOYMENT_TARGET=27.0 \
+              IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
               CODE_SIGN_IDENTITY="" \
@@ -163,10 +166,8 @@ jobs:
             ( cd "$stage" && zip -qry "$ipa" Payload )
             unzip -l "$ipa" | head -12
             ls -lh "$ipa"
-            built="$built $target"
           done
 
-          echo "built=$built" >> "$GITHUB_OUTPUT"
           ls -lh dist/
 
       - name: Import signing identity (optional)
@@ -218,7 +219,7 @@ jobs:
           for target in $TARGETS; do
             work="$RUNNER_TEMP/resign-$target"
             rm -rf "$work"; mkdir -p "$work"
-            unzip -q "dist/$target-unsigned.ipa" -d "$work"
+            unzip -q "$DIST/$target-unsigned.ipa" -d "$work"
             app="$work/Payload/$target.app"
 
             if [ -d "$app/Frameworks" ]; then
