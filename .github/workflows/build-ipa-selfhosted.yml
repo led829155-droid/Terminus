@@ -1,0 +1,137 @@
+name: Build IPA (self-hosted)
+
+# Fallback for when the GitHub-hosted xcode-27 pool is saturated.
+# Requires a Mac runner registered on this repository with labels self-hosted + macos + xcode27.
+# Registration (on the Mac, once):
+#   mkdir actions-runner && cd actions-runner
+#   curl -o actions-runner.tar.gz -L https://github.com/actions/runner/releases/latest/download/actions-runner-osx-arm64.tar.gz
+#   tar xzf actions-runner.tar.gz
+#   ./config.sh --url https://github.com/led829155-droid/Terminus \
+#               --token <RUNNER_TOKEN> --labels self-hosted,macos,xcode27 --unattended
+#   ./run.sh
+# RUNNER_TOKEN comes from Settings -> Actions -> Runners -> New self-hosted runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Xcode configuration"
+        required: false
+        default: "Release"
+        type: choice
+        options: ["Release", "Debug"]
+      targets:
+        description: "Space separated targets to build (Terminus Demo)"
+        required: false
+        default: "Terminus Demo"
+        type: string
+
+concurrency:
+  group: build-ipa-selfhosted-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build IPA (self-hosted)
+    runs-on: [self-hosted, macos, xcode27]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify toolchain
+        id: xcode
+        env:
+          REQUIRED_SDK: "27.0"
+        run: |
+          set -euo pipefail
+          best_exact=""; best_any=""; best_any_ver=""
+          while IFS= read -r app; do
+            [ -n "$app" ] || continue
+            ver=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "?")
+            echo "  $app -> iphoneos $ver"
+            case "$ver" in
+              "$REQUIRED_SDK") [ -n "$best_exact" ] || best_exact="$app" ;;
+              27.*)
+                if [ -z "$best_any" ] || [ "$(printf '%s\n%s\n' "$best_any_ver" "$ver" | sort -V | tail -1)" = "$ver" ]; then
+                  best_any="$app"; best_any_ver="$ver"
+                fi
+                ;;
+            esac
+          done <<EOF
+          $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V)
+          EOF
+          if [ -n "$best_exact" ]; then CHOSEN="$best_exact"; SDK_VER="$REQUIRED_SDK"
+          elif [ -n "$best_any" ]; then CHOSEN="$best_any"; SDK_VER="$best_any_ver"
+          else
+            echo "::error::This Mac has no iOS 27 SDK. Install Xcode 27, then re-run."
+            exit 1
+          fi
+          sudo xcode-select -s "$CHOSEN/Contents/Developer" 2>/dev/null || xcode-select -s "$CHOSEN/Contents/Developer"
+          echo "Using: $CHOSEN (iphoneos SDK $SDK_VER)"
+          xcodebuild -version
+          echo "sdk=$SDK_VER" >> "$GITHUB_OUTPUT"
+
+      - name: Build unsigned IPAs
+        env:
+          CONFIGURATION: ${{ inputs.configuration || 'Release' }}
+          TARGETS: ${{ inputs.targets || 'Terminus Demo' }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          for target in $TARGETS; do
+            case "$target" in
+              Terminus) project="Terminus.xcodeproj" ;;
+              Demo)     project="demo/Demo.xcodeproj" ;;
+              *) echo "::error::Unknown target '$target'"; exit 1 ;;
+            esac
+
+            echo "=== $target ($project, $CONFIGURATION) ==="
+            out="$PWD/build/$target"
+            rm -rf "$out"; mkdir -p "$out"
+
+            xcodebuild \
+              -project "$project" \
+              -target "$target" \
+              -configuration "$CONFIGURATION" \
+              -sdk iphoneos \
+              ARCHS=arm64e \
+              ONLY_ACTIVE_ARCH=NO \
+              VALIDATE_PRODUCT=NO \
+              IPHONEOS_DEPLOYMENT_TARGET=27.0 \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              DEVELOPMENT_TEAM="" \
+              PROVISIONING_PROFILE_SPECIFIER="" \
+              CONFIGURATION_BUILD_DIR="$out" \
+              build
+
+            app="$out/$target.app"
+            [ -d "$app" ] || { echo "::error::$app missing"; exit 1; }
+
+            stage="pkg/$target"
+            rm -rf "$stage"; mkdir -p "$stage/Payload"
+            cp -R "$app" "$stage/Payload/"
+            rm -rf "$stage/Payload/$target.app/_CodeSignature" || true
+            rm -f  "$stage/Payload/$target.app/embedded.mobileprovision" || true
+            rm -rf "$stage/Payload/$target.app/SC_Info" || true
+
+            ipa="$PWD/dist/$target-unsigned.ipa"
+            rm -f "$ipa"
+            ( cd "$stage" && zip -qry "$ipa" Payload )
+            ls -lh "$ipa"
+          done
+
+      - name: Upload IPAs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipa-selfhosted
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 30
