@@ -10,11 +10,11 @@ on:
         type: choice
         options: ["Release", "Debug"]
       runner:
-        description: "Runner label. Terminus needs the iOS 27.0 SDK, so an Xcode 27 image is required."
+        description: "Runner label. Terminus needs the iOS 27.0 SDK, so an Xcode 27 image is required. xlarge needs paid minutes."
         required: false
-        default: "xcode-27-xlarge"
+        default: "xcode-27"
         type: choice
-        options: ["xcode-27-xlarge", "xcode-27", "macos-latest", "macos-15", "macos-14"]
+        options: ["xcode-27", "xcode-27-xlarge", "macos-latest", "macos-15", "macos-14"]
   push:
     branches: ["main"]
     paths:
@@ -38,7 +38,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.name }} (${{ inputs.configuration || 'Release' }})
-    runs-on: ${{ inputs.runner || 'xcode-27-xlarge' }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       # Job-level so step `if:` can read it (secrets are not allowed inside a step `if:`).
       HAS_SIGNING: ${{ secrets.BUILD_CERTIFICATE_BASE64 != '' && secrets.MOBILEPROVISION_BASE64 != '' }}
