@@ -65,28 +65,39 @@ jobs:
           REQUIRED_SDK: "27.0"
         run: |
           set -euo pipefail
-          CANDIDATES=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V || true)
-          echo "Available Xcodes:"
-          echo "$CANDIDATES"
-          NEWEST=$(echo "$CANDIDATES" | tail -1)
-          if [ -z "$NEWEST" ]; then
-            echo "::error::No Xcode installation found on runner"
+          # Prefer the Xcode whose iphoneos SDK matches the pinned 24B156 ABI exactly
+          # (iPhoneOS27.0); fall back to the highest 27.x on the image.
+          best_exact=""
+          best_any=""
+          best_any_ver=""
+          while IFS= read -r app; do
+            [ -n "$app" ] || continue
+            ver=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "?")
+            echo "  $app -> iphoneos $ver"
+            case "$ver" in
+              "$REQUIRED_SDK") [ -n "$best_exact" ] || best_exact="$app" ;;
+              27.*)
+                if [ -z "$best_any" ] || [ "$(printf '%s\n%s\n' "$best_any_ver" "$ver" | sort -V | tail -1)" = "$ver" ]; then
+                  best_any="$app"; best_any_ver="$ver"
+                fi
+                ;;
+            esac
+          done <<EOF
+          $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -Vr || true)
+          EOF
+
+          if [ -n "$best_exact" ]; then
+            CHOSEN="$best_exact"; SDK_VER="$REQUIRED_SDK"
+          elif [ -n "$best_any" ]; then
+            CHOSEN="$best_any"; SDK_VER="$best_any_ver"
+          else
+            echo "::error::No Xcode on this runner provides an iOS 27 SDK. Terminus pins the iOS 27 ABI (HOST_VM_INFO64_COUNT == 0x68); a 26.x SDK fails closed at compile time. Use runner input 'xcode-27'."
             exit 1
           fi
-          sudo xcode-select -s "$NEWEST/Contents/Developer"
-          echo "Using: $NEWEST"
+
+          sudo xcode-select -s "$CHOSEN/Contents/Developer"
+          echo "Using: $CHOSEN (iphoneos SDK $SDK_VER)"
           xcodebuild -version
-
-          SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
-          echo "iphoneos SDK: $SDK_VER"
-
-          # Terminus pins the iOS 27 ABI (HOST_VM_INFO64 / vm_statistics64_super layout).
-          # A 26.x SDK fails closed at compile time, so gate here with a readable error.
-          HIGHER=$(printf '%s\n' "$REQUIRED_SDK" "$SDK_VER" | sort -V | tail -1)
-          if [ "$HIGHER" != "$SDK_VER" ]; then
-            echo "::error::Runner provides iphoneos SDK $SDK_VER but $REQUIRED_SDK is required. Select the runner input 'xcode-27' (Xcode 27 image); macos-latest ships SDK 26.5."
-            exit 1
-          fi
           echo "sdk=$SDK_VER" >> "$GITHUB_OUTPUT"
           echo "deploy_target=$REQUIRED_SDK" >> "$GITHUB_OUTPUT"
 
