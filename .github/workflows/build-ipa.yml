@@ -12,9 +12,9 @@ on:
       runner:
         description: "Runner label. Terminus needs the iOS 27.0 SDK, so an Xcode 27 image is required."
         required: false
-        default: "xcode-27"
+        default: "xcode-27-xlarge"
         type: choice
-        options: ["xcode-27", "xcode-27-xlarge", "macos-latest", "macos-15", "macos-14"]
+        options: ["xcode-27-xlarge", "xcode-27", "macos-latest", "macos-15", "macos-14"]
   push:
     branches: ["main"]
     paths:
@@ -38,7 +38,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.name }} (${{ inputs.configuration || 'Release' }})
-    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    runs-on: ${{ inputs.runner || 'xcode-27-xlarge' }}
     env:
       # Job-level so step `if:` can read it (secrets are not allowed inside a step `if:`).
       HAS_SIGNING: ${{ secrets.BUILD_CERTIFICATE_BASE64 != '' && secrets.MOBILEPROVISION_BASE64 != '' }}
@@ -91,7 +91,7 @@ jobs:
           elif [ -n "$best_any" ]; then
             CHOSEN="$best_any"; SDK_VER="$best_any_ver"
           else
-            echo "::error::No Xcode on this runner provides an iOS 27 SDK. Terminus pins the iOS 27 ABI (HOST_VM_INFO64_COUNT == 0x68); a 26.x SDK fails closed at compile time. Use runner input 'xcode-27'."
+            echo "::error::No Xcode on this runner provides an iOS 27 SDK. Terminus pins the iOS 27 ABI (HOST_VM_INFO64_COUNT == 0x68); a 26.x SDK fails closed at compile time. Use runner input 'xcode-27' or 'xcode-27-xlarge'."
             exit 1
           fi
 
