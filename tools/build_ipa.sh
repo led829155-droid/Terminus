@@ -1,6 +1,6 @@
 #!/bin/bash
 # Local unsigned IPA build for Terminus / Demo.
-# Requires macOS with Xcode 27 (iPhoneOS27.0 SDK).
+# Requires macOS with an iOS 26+ SDK (Xcode 26 or 27).
 # Usage: ./tools/build_ipa.sh [Terminus|Demo|all] [Release|Debug]
 
 set -euo pipefail
@@ -13,14 +13,18 @@ CONFIG="${2:-Release}"
 
 SDK_VER="$(xcrun --sdk iphoneos --show-sdk-version)"
 echo "iphoneos SDK: $SDK_VER"
-case "$SDK_VER" in
-  27.*) ;;
+# krw.m pins the iOS 27 HOST_VM_INFO64 ABI in source, so any iOS 26+ SDK works.
+MAJOR="${SDK_VER%%.*}"
+case "$MAJOR" in
+  2[6-9]) ;;
   *)
-    echo "error: iPhoneOS27.0 SDK required (Terminus pins the iOS 27 ABI); found $SDK_VER" >&2
-    echo "       Install Xcode 27 and run: sudo xcode-select -s /Applications/Xcode_27.app" >&2
+    echo "error: an iOS 26+ SDK is required; found $SDK_VER" >&2
     exit 1
     ;;
 esac
+DEPLOY="$SDK_VER"
+case "$SDK_VER" in 27.*|28.*|29.*) DEPLOY="27.0" ;; esac
+echo "deployment target: $DEPLOY"
 
 build_one() {
   local project="$1" target="$2" out="build/$2"
@@ -37,7 +41,7 @@ build_one() {
     ARCHS=arm64e \
     ONLY_ACTIVE_ARCH=NO \
     VALIDATE_PRODUCT=NO \
-    IPHONEOS_DEPLOYMENT_TARGET=27.0 \
+    IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY" \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \

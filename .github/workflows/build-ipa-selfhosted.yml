@@ -42,43 +42,50 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Verify toolchain
+      - name: Select Xcode
         id: xcode
         env:
-          REQUIRED_SDK: "27.0"
+          TARGET_SDK: "27.0"
         run: |
           set -euo pipefail
-          best_exact=""; best_any=""; best_any_ver=""
+          # krw.m pins the iOS 27 HOST_VM_INFO64 ABI in source, so any iOS 26+
+          # SDK on this Mac produces a correct binary.
+          best=""; best_ver=""
           while IFS= read -r app; do
             [ -n "$app" ] || continue
             ver=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk iphoneos --show-sdk-version 2>/dev/null || echo "?")
             echo "  $app -> iphoneos $ver"
-            case "$ver" in
-              "$REQUIRED_SDK") [ -n "$best_exact" ] || best_exact="$app" ;;
-              27.*)
-                if [ -z "$best_any" ] || [ "$(printf '%s\n%s\n' "$best_any_ver" "$ver" | sort -V | tail -1)" = "$ver" ]; then
-                  best_any="$app"; best_any_ver="$ver"
-                fi
-                ;;
-            esac
+            [ "$ver" = "?" ] && continue
+            major=${ver%%.*}
+            [ "$major" -ge 26 ] 2>/dev/null || continue
+            if [ "$ver" = "$TARGET_SDK" ]; then
+              best="$app"; best_ver="$ver"; break
+            fi
+            if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best_ver" "$ver" | sort -V | tail -1)" = "$ver" ]; then
+              best="$app"; best_ver="$ver"
+            fi
           done <<EOF
           $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V)
           EOF
-          if [ -n "$best_exact" ]; then CHOSEN="$best_exact"; SDK_VER="$REQUIRED_SDK"
-          elif [ -n "$best_any" ]; then CHOSEN="$best_any"; SDK_VER="$best_any_ver"
-          else
-            echo "::error::This Mac has no iOS 27 SDK. Install Xcode 27, then re-run."
+          if [ -z "$best" ]; then
+            echo "::error::This Mac has no iOS 26+ SDK. Install Xcode 26 or 27."
             exit 1
           fi
-          sudo xcode-select -s "$CHOSEN/Contents/Developer" 2>/dev/null || xcode-select -s "$CHOSEN/Contents/Developer"
-          echo "Using: $CHOSEN (iphoneos SDK $SDK_VER)"
+          xcode-select -s "$best/Contents/Developer" 2>/dev/null || sudo xcode-select -s "$best/Contents/Developer"
+          echo "Using: $best (iphoneos SDK $best_ver)"
           xcodebuild -version
-          echo "sdk=$SDK_VER" >> "$GITHUB_OUTPUT"
+          DEPLOY=$(printf '%s\n%s\n' "$TARGET_SDK" "$best_ver" | sort -V | head -1)
+          if [ "$best_ver" != "$TARGET_SDK" ]; then
+            echo "::warning::Compiling against SDK $best_ver; ABI pinned in source, deployment target $DEPLOY."
+          fi
+          echo "sdk=$best_ver" >> "$GITHUB_OUTPUT"
+          echo "deploy_target=$DEPLOY" >> "$GITHUB_OUTPUT"
 
       - name: Build unsigned IPAs
         env:
           CONFIGURATION: ${{ inputs.configuration || 'Release' }}
           TARGETS: ${{ inputs.targets || 'Terminus Demo' }}
+          DEPLOY_TARGET: ${{ steps.xcode.outputs.deploy_target }}
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -102,7 +109,7 @@ jobs:
               ARCHS=arm64e \
               ONLY_ACTIVE_ARCH=NO \
               VALIDATE_PRODUCT=NO \
-              IPHONEOS_DEPLOYMENT_TARGET=27.0 \
+              IPHONEOS_DEPLOYMENT_TARGET="${DEPLOY_TARGET:-27.0}" \
               CODE_SIGNING_ALLOWED=NO \
               CODE_SIGNING_REQUIRED=NO \
               CODE_SIGN_IDENTITY="" \
