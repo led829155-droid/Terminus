@@ -10,11 +10,16 @@ on:
         type: choice
         options: ["Release", "Debug"]
       runner:
-        description: "Runner label. Terminus needs the iOS 27.0 SDK, so an Xcode 27 image is required. xlarge needs paid minutes."
+        description: "Runner label. Terminus needs the iOS 27.0 SDK, so an Xcode 27 image is required."
         required: false
         default: "xcode-27"
         type: choice
         options: ["xcode-27", "xcode-27-xlarge", "macos-latest", "macos-15", "macos-14"]
+      targets:
+        description: "Space separated targets to build (Terminus Demo)"
+        required: false
+        default: "Terminus Demo"
+        type: string
   push:
     branches: ["main"]
     paths:
@@ -37,36 +42,26 @@ permissions:
 
 jobs:
   build:
-    name: ${{ matrix.name }} (${{ inputs.configuration || 'Release' }})
+    name: Build IPA
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       # Job-level so step `if:` can read it (secrets are not allowed inside a step `if:`).
       HAS_SIGNING: ${{ secrets.BUILD_CERTIFICATE_BASE64 != '' && secrets.MOBILEPROVISION_BASE64 != '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Terminus
-            project: Terminus.xcodeproj
-            target: Terminus
-          - name: Demo
-            project: demo/Demo.xcodeproj
-            target: Demo
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Select newest Xcode
+      - name: Select Xcode with the iOS 27 SDK
         id: xcode
         env:
           REQUIRED_SDK: "27.0"
         run: |
           set -euo pipefail
-          # Prefer the Xcode whose iphoneos SDK matches the pinned 24B156 ABI exactly
-          # (iPhoneOS27.0); fall back to the highest 27.x on the image.
+          # Terminus pins the iOS 27 ABI (HOST_VM_INFO64_COUNT == 0x68,
+          # sizeof(vm_statistics64_data_t) == 0x1a0). A 26.x SDK fails the
+          # static asserts at compile time, so select the SDK deliberately.
           best_exact=""
           best_any=""
           best_any_ver=""
@@ -83,7 +78,7 @@ jobs:
                 ;;
             esac
           done <<EOF
-          $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -Vr || true)
+          $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V)
           EOF
 
           if [ -n "$best_exact" ]; then
@@ -91,7 +86,7 @@ jobs:
           elif [ -n "$best_any" ]; then
             CHOSEN="$best_any"; SDK_VER="$best_any_ver"
           else
-            echo "::error::No Xcode on this runner provides an iOS 27 SDK. Terminus pins the iOS 27 ABI (HOST_VM_INFO64_COUNT == 0x68); a 26.x SDK fails closed at compile time. Use runner input 'xcode-27' or 'xcode-27-xlarge'."
+            echo "::error::No Xcode on this runner provides an iOS 27 SDK. Use runner input 'xcode-27'."
             exit 1
           fi
 
@@ -99,73 +94,80 @@ jobs:
           echo "Using: $CHOSEN (iphoneos SDK $SDK_VER)"
           xcodebuild -version
           echo "sdk=$SDK_VER" >> "$GITHUB_OUTPUT"
-          echo "deploy_target=$REQUIRED_SDK" >> "$GITHUB_OUTPUT"
 
-      - name: Build ${{ matrix.target }}
+      - name: Build unsigned IPAs
         id: build
         env:
           CONFIGURATION: ${{ inputs.configuration || 'Release' }}
-          PROJECT: ${{ matrix.project }}
-          TARGET: ${{ matrix.target }}
-          DEPLOY_TARGET: ${{ steps.xcode.outputs.deploy_target }}
+          TARGETS: ${{ inputs.targets || 'Terminus Demo' }}
         run: |
           set -euo pipefail
-          OUT="$PWD/build/$TARGET"
-          mkdir -p "$OUT"
-
-          xcodebuild \
-            -project "$PROJECT" \
-            -target "$TARGET" \
-            -configuration "$CONFIGURATION" \
-            -sdk iphoneos \
-            ARCHS=arm64e \
-            ONLY_ACTIVE_ARCH=NO \
-            VALIDATE_PRODUCT=NO \
-            IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGN_ENTITLEMENTS="" \
-            DEVELOPMENT_TEAM="" \
-            PROVISIONING_PROFILE_SPECIFIER="" \
-            CONFIGURATION_BUILD_DIR="$OUT" \
-            build
-
-          APP="$OUT/$TARGET.app"
-          if [ ! -d "$APP" ]; then
-            echo "::error::Build succeeded but $APP is missing"
-            exit 1
-          fi
-          echo "app_path=$APP" >> "$GITHUB_OUTPUT"
-          echo "built_deploy_target=$DEPLOY_TARGET" >> "$GITHUB_OUTPUT"
-          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
-          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
-          lipo -info "$APP/$TARGET" || true
-
-      - name: Package unsigned IPA
-        id: package
-        env:
-          CONFIGURATION: ${{ inputs.configuration || 'Release' }}
-          TARGET: ${{ matrix.target }}
-          APP: ${{ steps.build.outputs.app_path }}
-        run: |
-          set -euo pipefail
-          STAGE="package/$TARGET"
-          rm -rf "$STAGE"
-          mkdir -p "$STAGE/Payload"
-          cp -R "$APP" "$STAGE/Payload/"
-          # Strip provisioning/profile residue so re-signers do not trip on it.
-          rm -rf "$STAGE/Payload/$TARGET.app/_CodeSignature" || true
-          rm -f  "$STAGE/Payload/$TARGET.app/embedded.mobileprovision" || true
-          rm -rf "$STAGE/Payload/$TARGET.app/SC_Info" || true
-
-          IPA="$PWD/dist/$TARGET-unsigned.ipa"
           mkdir -p dist
-          ( cd "$STAGE" && zip -qry "$IPA" Payload )
-          unzip -l "$IPA" | head -20
-          ls -lh "$IPA"
-          echo "ipa_path=$IPA" >> "$GITHUB_OUTPUT"
-          echo "ipa_name=$(basename "$IPA")" >> "$GITHUB_OUTPUT"
+
+          project_for() {
+            case "$1" in
+              Terminus) echo "Terminus.xcodeproj" ;;
+              Demo)     echo "demo/Demo.xcodeproj" ;;
+              *) echo "" ;;
+            esac
+          }
+
+          built=""
+          for target in $TARGETS; do
+            project=$(project_for "$target")
+            if [ -z "$project" ]; then
+              echo "::error::Unknown target '$target' (expected Terminus or Demo)"
+              exit 1
+            fi
+
+            echo "=== $target ($project, $CONFIGURATION) ==="
+            out="$PWD/build/$target"
+            rm -rf "$out"; mkdir -p "$out"
+
+            xcodebuild \
+              -project "$project" \
+              -target "$target" \
+              -configuration "$CONFIGURATION" \
+              -sdk iphoneos \
+              ARCHS=arm64e \
+              ONLY_ACTIVE_ARCH=NO \
+              VALIDATE_PRODUCT=NO \
+              IPHONEOS_DEPLOYMENT_TARGET=27.0 \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              CODE_SIGN_ENTITLEMENTS="" \
+              DEVELOPMENT_TEAM="" \
+              PROVISIONING_PROFILE_SPECIFIER="" \
+              CONFIGURATION_BUILD_DIR="$out" \
+              build
+
+            app="$out/$target.app"
+            if [ ! -d "$app" ]; then
+              echo "::error::Build succeeded but $app is missing"
+              exit 1
+            fi
+            /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$app/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$app/Info.plist" || true
+            lipo -info "$app/$target" || true
+
+            stage="pkg/$target"
+            rm -rf "$stage"; mkdir -p "$stage/Payload"
+            cp -R "$app" "$stage/Payload/"
+            rm -rf "$stage/Payload/$target.app/_CodeSignature" || true
+            rm -f  "$stage/Payload/$target.app/embedded.mobileprovision" || true
+            rm -rf "$stage/Payload/$target.app/SC_Info" || true
+
+            ipa="$PWD/dist/$target-unsigned.ipa"
+            rm -f "$ipa"
+            ( cd "$stage" && zip -qry "$ipa" Payload )
+            unzip -l "$ipa" | head -12
+            ls -lh "$ipa"
+            built="$built $target"
+          done
+
+          echo "built=$built" >> "$GITHUB_OUTPUT"
+          ls -lh dist/
 
       - name: Import signing identity (optional)
         if: env.HAS_SIGNING == 'true'
@@ -192,60 +194,63 @@ jobs:
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           cp "$PROFILE_PATH" "$HOME/Library/MobileDevice/Provisioning Profiles/ci.mobileprovision"
 
-          # Extract the entitlements + app id the profile actually grants.
           security cms -D -i "$PROFILE_PATH" > "$RUNNER_TEMP/profile.plist"
           /usr/libexec/PlistBuddy -x -c "Print :Entitlements" "$RUNNER_TEMP/profile.plist" > "$RUNNER_TEMP/entitlements.plist"
           TEAM_ID=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" "$RUNNER_TEMP/profile.plist")
           echo "SIGNING_TEAM=$TEAM_ID" >> "$GITHUB_ENV"
           echo "Imported identity for team $TEAM_ID"
 
-      - name: Resign IPA (optional)
+      - name: Resign IPAs (optional)
         if: env.HAS_SIGNING == 'true'
         env:
-          IPA: ${{ steps.package.outputs.ipa_path }}
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ inputs.targets || 'Terminus Demo' }}
         run: |
           set -euo pipefail
-          WORK="$RUNNER_TEMP/resign-$TARGET"
-          rm -rf "$WORK"; mkdir -p "$WORK"
-          unzip -q "$IPA" -d "$WORK"
-          APP="$WORK/Payload/$TARGET.app"
-          ENT="$RUNNER_TEMP/entitlements.plist"
-
           IDENTITY=$(security find-identity -v -p codesigning | awk -F'"' '/Apple (Development|Distribution)/{print $2; exit}')
           if [ -z "$IDENTITY" ]; then
             echo "::error::No usable codesigning identity in keychain"
             exit 1
           fi
           echo "Signing as: $IDENTITY"
+          ENT="$RUNNER_TEMP/entitlements.plist"
+          DIST="$PWD/dist"
 
-          if [ -d "$APP/Frameworks" ]; then
-            find "$APP/Frameworks" -name "*.framework" -o -name "*.dylib" | while read -r item; do
-              codesign --force --timestamp=none --sign "$IDENTITY" --generate-entitlement-der "$item"
-            done
-          fi
-          codesign --force --timestamp=none --sign "$IDENTITY" \
-            --entitlements "$ENT" --generate-entitlement-der "$APP"
-          codesign --verify --deep --strict --verbose=2 "$APP"
+          for target in $TARGETS; do
+            work="$RUNNER_TEMP/resign-$target"
+            rm -rf "$work"; mkdir -p "$work"
+            unzip -q "dist/$target-unsigned.ipa" -d "$work"
+            app="$work/Payload/$target.app"
 
-          cp "$RUNNER_TEMP/profile.mobileprovision" "$APP/embedded.mobileprovision"
-          SIGNED="$PWD/dist/$TARGET-signed.ipa"
-          ( cd "$WORK" && zip -qry "$SIGNED" Payload )
-          ls -lh "$SIGNED"
+            if [ -d "$app/Frameworks" ]; then
+              find "$app/Frameworks" \( -name "*.framework" -o -name "*.dylib" \) -print0 |
+                while IFS= read -r -d '' item; do
+                  codesign --force --timestamp=none --sign "$IDENTITY" --generate-entitlement-der "$item"
+                done
+            fi
 
-      - name: Upload IPA artifact
+            codesign --force --timestamp=none --sign "$IDENTITY" \
+              --entitlements "$ENT" --generate-entitlement-der "$app"
+            codesign --verify --deep --strict --verbose=2 "$app"
+
+            cp "$RUNNER_TEMP/profile.mobileprovision" "$app/embedded.mobileprovision"
+            rm -f "$DIST/$target-signed.ipa"
+            ( cd "$work" && zip -qry "$DIST/$target-signed.ipa" Payload )
+            ls -lh "$DIST/$target-signed.ipa"
+          done
+
+      - name: Upload IPAs
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}-ipa
+          name: ipa
           path: dist/*.ipa
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload .app bundle
+      - name: Upload .app bundles
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}-app
-          path: build/${{ matrix.target }}/*.app
+          name: app-bundles
+          path: build/*/*.app
           if-no-files-found: error
           retention-days: 14
 
@@ -254,17 +259,3 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*.ipa
-
-  summary:
-    name: Build summary
-    needs: build
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Report
-        run: |
-          echo "### Build result: ${{ needs.build.result }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Artifacts (unsigned): \`Terminus-ipa\`, \`Terminus-app\`, \`Demo-ipa\`, \`Demo-app\`." >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Install: sign the .ipa with Sideloadly / eSign / TrollStore (iOS 27.0+ device, arm64e)." >> "$GITHUB_STEP_SUMMARY"
