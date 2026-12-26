@@ -9,17 +9,12 @@ on:
         default: "Release"
         type: choice
         options: ["Release", "Debug"]
-      deployment_target:
-        description: "Override IPHONEOS_DEPLOYMENT_TARGET (empty = auto from runner SDK)"
-        required: false
-        default: ""
-        type: string
       runner:
-        description: "Runner label (needs Xcode 27 for the iOS 27.0 SDK)"
+        description: "Runner label. Terminus needs the iOS 27.0 SDK, so an Xcode 27 image is required."
         required: false
-        default: "macos-latest"
+        default: "xcode-27"
         type: choice
-        options: ["macos-latest", "macos-26", "macos-15", "macos-14"]
+        options: ["xcode-27", "xcode-27-xlarge", "macos-latest", "macos-15", "macos-14"]
   push:
     branches: ["main"]
     paths:
@@ -43,7 +38,7 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.name }} (${{ inputs.configuration || 'Release' }})
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     env:
       # Job-level so step `if:` can read it (secrets are not allowed inside a step `if:`).
       HAS_SIGNING: ${{ secrets.BUILD_CERTIFICATE_BASE64 != '' && secrets.MOBILEPROVISION_BASE64 != '' }}
@@ -66,9 +61,11 @@ jobs:
 
       - name: Select newest Xcode
         id: xcode
+        env:
+          REQUIRED_SDK: "27.0"
         run: |
           set -euo pipefail
-          CANDIDATES=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V)
+          CANDIDATES=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V || true)
           echo "Available Xcodes:"
           echo "$CANDIDATES"
           NEWEST=$(echo "$CANDIDATES" | tail -1)
@@ -82,17 +79,16 @@ jobs:
 
           SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
           echo "iphoneos SDK: $SDK_VER"
-          OVERRIDE="${{ inputs.deployment_target }}"
-          REQ="${OVERRIDE:-27.0}"
-          # Terminus needs the iOS 27.0 SDK; fall back to the runner SDK when older.
-          NEED_LOWER=$(printf '%s\n' "$REQ" "$SDK_VER" | sort -V | head -1)
-          SDK_HIGHER=$(printf '%s\n' "$REQ" "$SDK_VER" | sort -V | tail -1)
-          if [ "$NEED_LOWER" = "$REQ" ] && [ "$SDK_HIGHER" = "$SDK_VER" ]; then
-            echo "deploy_target=$REQ" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::Runner SDK $SDK_VER < required $REQ; using $SDK_VER (iOS 27 API use may fail to compile)"
-            echo "deploy_target=$SDK_VER" >> "$GITHUB_OUTPUT"
+
+          # Terminus pins the iOS 27 ABI (HOST_VM_INFO64 / vm_statistics64_super layout).
+          # A 26.x SDK fails closed at compile time, so gate here with a readable error.
+          HIGHER=$(printf '%s\n' "$REQUIRED_SDK" "$SDK_VER" | sort -V | tail -1)
+          if [ "$HIGHER" != "$SDK_VER" ]; then
+            echo "::error::Runner provides iphoneos SDK $SDK_VER but $REQUIRED_SDK is required. Select the runner input 'xcode-27' (Xcode 27 image); macos-latest ships SDK 26.5."
+            exit 1
           fi
+          echo "sdk=$SDK_VER" >> "$GITHUB_OUTPUT"
+          echo "deploy_target=$REQUIRED_SDK" >> "$GITHUB_OUTPUT"
 
       - name: Build ${{ matrix.target }}
         id: build
@@ -106,40 +102,23 @@ jobs:
           OUT="$PWD/build/$TARGET"
           mkdir -p "$OUT"
 
-          build_once() {
-            xcodebuild \
-              -project "$PROJECT" \
-              -target "$TARGET" \
-              -configuration "$CONFIGURATION" \
-              -sdk iphoneos \
-              ARCHS=arm64e \
-              ONLY_ACTIVE_ARCH=NO \
-              VALIDATE_PRODUCT=NO \
-              IPHONEOS_DEPLOYMENT_TARGET="$1" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              CODE_SIGN_IDENTITY="" \
-              CODE_SIGN_ENTITLEMENTS="" \
-              DEVELOPMENT_TEAM="" \
-              PROVISIONING_PROFILE_SPECIFIER="" \
-              CONFIGURATION_BUILD_DIR="$OUT" \
-              build
-          }
-
-          # First pass with the strict deployment target (27.0 expected).
-          if build_once "$DEPLOY_TARGET"; then
-            echo "built_deploy_target=$DEPLOY_TARGET" >> "$GITHUB_OUTPUT"
-          else
-            SDK_VER=$(xcrun --sdk iphoneos --show-sdk-version)
-            if [ "$DEPLOY_TARGET" = "$SDK_VER" ]; then
-              echo "::error::Build failed with runner SDK $SDK_VER"
-              exit 1
-            fi
-            echo "::warning::Build failed at $DEPLOY_TARGET; retrying at runner SDK $SDK_VER"
-            rm -rf "$OUT"; mkdir -p "$OUT"
-            build_once "$SDK_VER"
-            echo "built_deploy_target=$SDK_VER" >> "$GITHUB_OUTPUT"
-          fi
+          xcodebuild \
+            -project "$PROJECT" \
+            -target "$TARGET" \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            VALIDATE_PRODUCT=NO \
+            IPHONEOS_DEPLOYMENT_TARGET="$DEPLOY_TARGET" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            CONFIGURATION_BUILD_DIR="$OUT" \
+            build
 
           APP="$OUT/$TARGET.app"
           if [ ! -d "$APP" ]; then
@@ -147,6 +126,7 @@ jobs:
             exit 1
           fi
           echo "app_path=$APP" >> "$GITHUB_OUTPUT"
+          echo "built_deploy_target=$DEPLOY_TARGET" >> "$GITHUB_OUTPUT"
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist" || true
           /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist" || true
           lipo -info "$APP/$TARGET" || true
